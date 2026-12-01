@@ -146,6 +146,7 @@ export const VoiceAssistantModal: React.FC = () => {
   const toolPendingRef = useRef<boolean>(false);
   const sessionTurnsRef = useRef<VoiceTurn[]>([]);
   const fallbackAbortRef = useRef<AbortController | null>(null);
+  const connectTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -252,6 +253,11 @@ export const VoiceAssistantModal: React.FC = () => {
     toolPendingRef.current = false;
     sessionReadyRef.current = false;
     stopAllPlayback();
+
+    if (connectTimerRef.current !== null) {
+      window.clearTimeout(connectTimerRef.current);
+      connectTimerRef.current = null;
+    }
 
     if (fallbackAbortRef.current) {
       try {
@@ -409,12 +415,28 @@ export const VoiceAssistantModal: React.FC = () => {
     try {
       // Open WebSocket and Output AudioContext immediately in parallel with mic acquisition
       const outputCtx = new AudioContext({ sampleRate: 24000 });
+      if (outputCtx.state === "suspended") {
+        outputCtx.resume().catch(() => {});
+      }
       outputAudioCtxRef.current = outputCtx;
       nextStartTimeRef.current = outputCtx.currentTime;
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(`${protocol}//${window.location.host}/api/live`);
       wsRef.current = ws;
+
+      // Guard against indefinite "Connecting..." stall
+      connectTimerRef.current = window.setTimeout(() => {
+        if (seq !== sessionSeqRef.current || sessionReadyRef.current) return;
+        connectTimerRef.current = null;
+        try {
+          ws.close();
+        } catch {}
+        setToolStatus("");
+        setErrorMsg("Live voice handshake timed out. Tap Reconnect or type/tap a prompt below for fast voice answers.");
+        setAgentTranscript("Ready in fast voice chat mode. Type or pick a prompt below.");
+        setConnectionState("error");
+      }, 7500);
 
       const clientDateTime = new Date().toLocaleString(undefined, {
         weekday: "short",
@@ -461,6 +483,10 @@ export const VoiceAssistantModal: React.FC = () => {
         const msg = JSON.parse(event.data);
 
         if (msg.type === "ready") {
+          if (connectTimerRef.current !== null) {
+            window.clearTimeout(connectTimerRef.current);
+            connectTimerRef.current = null;
+          }
           sessionReadyRef.current = true;
           setConnectionState("listening");
           setAgentTranscript(
@@ -543,6 +569,9 @@ export const VoiceAssistantModal: React.FC = () => {
 
       streamRef.current = stream;
       const inputCtx = new AudioContext({ sampleRate: 16000 });
+      if (inputCtx.state === "suspended") {
+        inputCtx.resume().catch(() => {});
+      }
       inputAudioCtxRef.current = inputCtx;
 
       const source = inputCtx.createMediaStreamSource(stream);
@@ -711,29 +740,40 @@ export const VoiceAssistantModal: React.FC = () => {
     let speechStarted = false;
     const rate = getSpeechRate(userProfile.speed);
 
+    const postSpeechState = () =>
+      sessionReadyRef.current
+        ? "listening"
+        : isOfflineMode || !liveVoiceCapable
+        ? "offline"
+        : "idle";
+
     const flushSpeechQueue = (flushRemaining = false) => {
       const unspoken = accumulated.slice(spokenIndex);
-      if (!unspoken) return;
+      if (!unspoken) {
+        if (flushRemaining && !speechStarted) {
+          setConnectionState(postSpeechState());
+        }
+        return;
+      }
       if (flushRemaining) {
         if (unspoken.trim()) {
           speakWithAccent(unspoken.trim(), {
             accent: voiceAccent,
             rate,
             queue: speechStarted,
-            onEnd: () =>
-              setConnectionState(isOfflineMode || !liveVoiceCapable ? "offline" : "listening")
+            onEnd: () => setConnectionState(postSpeechState())
           });
           spokenIndex = accumulated.length;
           speechStarted = true;
         } else {
-          setConnectionState(isOfflineMode || !liveVoiceCapable ? "offline" : "listening");
+          setConnectionState(postSpeechState());
         }
         return;
       }
 
-      // Speak each finished sentence as soon as punctuation arrives
+      // Speak each finished clause/sentence as soon as punctuation arrives
       const match = unspoken.match(/^([\s\S]*?[.!?](?:\s|$)|\S[\s\S]*?\n)/);
-      if (match && match[1].trim().length >= 12) {
+      if (match && match[1].trim().length >= 6) {
         const sentence = match[1].trim();
         speakWithAccent(sentence, {
           accent: voiceAccent,

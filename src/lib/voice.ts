@@ -98,7 +98,12 @@ export function speakWithAccent(
   }
 ): void {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-  const cleanText = text.replace(/[*#`_~]/g, "").trim();
+  const cleanText = text
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/[*#`_~>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!cleanText) return;
 
   const accent = options?.accent || loadVoiceAccent();

@@ -31,8 +31,15 @@ import {
   Link2,
   Unplug,
   AlertCircle,
-  CheckCheck
+  CheckCheck,
+  Copy,
+  Check,
+  Calendar,
+  KeyRound,
+  Mic,
+  Sparkles
 } from "lucide-react";
+import { buildAppsScriptBridgeCode, generateBridgeSecret } from "../../lib/googleClassroom";
 
 const GRADE_OPTIONS_4: { label: string; point: number }[] = [
   { label: "A+ (4.00)", point: 4.0 },
@@ -73,14 +80,27 @@ function getCefrForBand(band: number): string {
   return "CEFR B1 · Intermediate";
 }
 
-export const StudyTableView: React.FC = () => {
+interface StudyTableViewProps {
+  activeSection?: "academic" | "ielts";
+  onSelectSection?: (section: "academic" | "ielts") => void;
+  onAskAI?: (prompt: string) => void;
+}
+
+export const StudyTableView: React.FC<StudyTableViewProps> = ({
+  activeSection,
+  onSelectSection,
+  onAskAI
+}) => {
   const {
     studyWorkspace,
     updateStudyWorkspace,
+    openVoiceWithAgent,
     classroomTokenReady,
     classroomSyncing,
     classroomSyncError,
     connectGoogleClassroom,
+    connectClassroomBridge,
+    connectClassroomIcsFeeds,
     syncGoogleClassroomNow,
     disconnectGoogleClassroom,
     updateClassroomPreferences,
@@ -88,7 +108,18 @@ export const StudyTableView: React.FC = () => {
     markAllClassroomNotificationsRead,
     clearClassroomNotificationHistory
   } = useApp();
-  const [subTab, setSubTab] = useState<"academic" | "ielts">("academic");
+  const [subTab, setSubTab] = useState<"academic" | "ielts">(activeSection || "academic");
+
+  useEffect(() => {
+    if (activeSection) {
+      setSubTab(activeSection);
+    }
+  }, [activeSection]);
+
+  const handleSwitchSubTab = (section: "academic" | "ielts") => {
+    setSubTab(section);
+    onSelectSection?.(section);
+  };
 
   // Google Classroom Connections UI state
   const [taskSourceFilter, setTaskSourceFilter] = useState<"all" | "classroom" | "manual">("all");
@@ -97,6 +128,16 @@ export const StudyTableView: React.FC = () => {
   const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
   const [removeTasksOnDisconnect, setRemoveTasksOnDisconnect] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+
+  // Any-Gmail Classroom Bridge / ICS Feed UI state
+  const [anyGmailPanelOpen, setAnyGmailPanelOpen] = useState(false);
+  const [anyGmailTab, setAnyGmailTab] = useState<"apps_script" | "ics">("apps_script");
+  const [bridgeEmailInput, setBridgeEmailInput] = useState("");
+  const [bridgeUrlInput, setBridgeUrlInput] = useState("");
+  const [bridgeSecretInput, setBridgeSecretInput] = useState(() => generateBridgeSecret());
+  const [icsFeedInput, setIcsFeedInput] = useState("");
+  const [copiedBridgeScript, setCopiedBridgeScript] = useState(false);
+  const [showScriptCode, setShowScriptCode] = useState(false);
 
   // Academic: GPA quick add
   const [courseSemester, setCourseSemester] = useState("Semester 3");
@@ -384,17 +425,19 @@ export const StudyTableView: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-white/[0.08] pb-4 text-left">
           <div>
             <h1 className="font-display text-2xl font-semibold text-slate-900 dark:text-white">
-              Study Table
+              {subTab === "ielts" ? "IELTS Preparation" : "Study Table"}
             </h1>
             <p className="text-sm text-slate-500 dark:text-[#94a3b8] mt-1">
-              University coursework trackers, GPA calculator, focus timer, and IELTS preparation workspace.
+              {subTab === "ielts"
+                ? "Target band calculator, 4-skill mock tracker, preparation checklist, and speaking/writing vocabulary."
+                : "University coursework trackers, CGPA calculator, focus timer, and Google Classroom sync."}
             </p>
           </div>
 
           <div className="inline-flex items-center p-1 rounded-xl bg-slate-200/70 dark:bg-[#181c2b] border border-slate-200 dark:border-white/[0.08] shrink-0">
             <button
               type="button"
-              onClick={() => setSubTab("academic")}
+              onClick={() => handleSwitchSubTab("academic")}
               className={`px-4 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
                 subTab === "academic"
                   ? "bg-white dark:bg-[#0b0d14] text-slate-900 dark:text-white shadow-xs"
@@ -406,7 +449,7 @@ export const StudyTableView: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setSubTab("ielts")}
+              onClick={() => handleSwitchSubTab("ielts")}
               className={`px-4 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
                 subTab === "ielts"
                   ? "bg-white dark:bg-[#0b0d14] text-slate-900 dark:text-white shadow-xs"
@@ -473,7 +516,14 @@ export const StudyTableView: React.FC = () => {
                     </h2>
                     {classroomConn.connected && (
                       <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
-                        · {classroomTokenReady ? "Live sync active" : "Synced (reconnect for live polling)"}
+                        ·{" "}
+                        {classroomConn.connectionMode === "apps_script"
+                          ? "Apps Script Bridge active"
+                          : classroomConn.connectionMode === "ics"
+                          ? "Calendar ICS feed active"
+                          : classroomTokenReady
+                          ? "Live sync active"
+                          : "Synced (reconnect for live polling)"}
                       </span>
                     )}
                   </div>
@@ -482,13 +532,15 @@ export const StudyTableView: React.FC = () => {
                       ? `Connected as ${classroomConn.accountName || "Google Account"} (${classroomConn.accountEmail})${
                           classroomConn.lastSyncAt ? ` · Last synced ${classroomConn.lastSyncAt}` : ""
                         }`
-                      : "Authorize with Google OAuth 2.0 to sync active courses, auto-import assignments into your Task Manager, and receive teacher announcement alerts."}
+                      : "Sync active Google Classroom courses, auto-import assignments into your Task Manager, and receive announcement alerts from any Gmail."}
                   </p>
                 </div>
 
                 {classroomConn.connected ? (
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {classroomTokenReady ? (
+                    {classroomTokenReady ||
+                    classroomConn.connectionMode === "apps_script" ||
+                    classroomConn.connectionMode === "ics" ? (
                       <button
                         type="button"
                         onClick={() => void syncGoogleClassroomNow({ silent: false })}
@@ -521,7 +573,15 @@ export const StudyTableView: React.FC = () => {
                       disabled={classroomSyncing}
                       className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-[#181c2b] hover:bg-slate-200 dark:hover:bg-[#1f2437] text-slate-700 dark:text-[#cbd5e1] text-xs font-medium cursor-pointer whitespace-nowrap transition-colors"
                     >
-                      Switch Account
+                      Switch OAuth
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setAnyGmailPanelOpen(prev => !prev)}
+                      className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-[#181c2b] hover:bg-slate-200 dark:hover:bg-[#1f2437] text-[#0072FF] dark:text-[#00E5FF] text-xs font-medium cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      {anyGmailPanelOpen ? "Hide Any-Gmail Setup" : "Switch / Any Gmail"}
                     </button>
 
                     <button
@@ -534,41 +594,264 @@ export const StudyTableView: React.FC = () => {
                     </button>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => void connectGoogleClassroom(true)}
-                    disabled={classroomSyncing}
-                    className="h-10 px-4 rounded-xl bg-white dark:bg-[#131314] border border-[#747775] dark:border-[#8e918f] hover:bg-slate-50 dark:hover:bg-[#1f2024] text-[#1f1f1f] dark:text-[#e3e3e3] text-sm font-medium flex items-center gap-2.5 cursor-pointer whitespace-nowrap shadow-xs transition-colors disabled:opacity-60"
-                  >
-                    <svg viewBox="0 0 24 24" className="w-[18px] h-[18px] shrink-0" aria-hidden="true">
-                      <path fill="#EA4335" d="M12 5c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 1.09 14.97 0 12 0 7.31 0 3.26 2.69 1.29 6.6l3.66 2.84C5.81 6.86 8.65 5 12 5z" />
-                      <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58l3.72 2.89c2.17-2 3.7-4.95 3.7-8.71z" />
-                      <path fill="#FBBC05" d="M4.95 14.44A7.12 7.12 0 0 1 4.58 12c0-.85.15-1.68.37-2.44L1.29 6.72A11.98 11.98 0 0 0 0 12c0 1.93.46 3.77 1.29 5.28l3.66-2.84z" />
-                      <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.72-2.89c-1.08.72-2.45 1.16-4.21 1.16-3.35 0-6.19-1.86-7.05-4.44l-3.66 2.84C3.26 21.31 7.31 24 12 24z" />
-                    </svg>
-                    <span>{classroomSyncing ? "Connecting Google Classroom..." : "Sign in with Google"}</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void connectGoogleClassroom(true)}
+                      disabled={classroomSyncing}
+                      className="h-10 px-4 rounded-xl bg-white dark:bg-[#131314] border border-[#747775] dark:border-[#8e918f] hover:bg-slate-50 dark:hover:bg-[#1f2024] text-[#1f1f1f] dark:text-[#e3e3e3] text-sm font-medium flex items-center gap-2.5 cursor-pointer whitespace-nowrap shadow-xs transition-colors disabled:opacity-60"
+                    >
+                      <svg viewBox="0 0 24 24" className="w-[18px] h-[18px] shrink-0" aria-hidden="true">
+                        <path fill="#EA4335" d="M12 5c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 1.09 14.97 0 12 0 7.31 0 3.26 2.69 1.29 6.6l3.66 2.84C5.81 6.86 8.65 5 12 5z" />
+                        <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58l3.72 2.89c2.17-2 3.7-4.95 3.7-8.71z" />
+                        <path fill="#FBBC05" d="M4.95 14.44A7.12 7.12 0 0 1 4.58 12c0-.85.15-1.68.37-2.44L1.29 6.72A11.98 11.98 0 0 0 0 12c0 1.93.46 3.77 1.29 5.28l3.66-2.84z" />
+                        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.72-2.89c-1.08.72-2.45 1.16-4.21 1.16-3.35 0-6.19-1.86-7.05-4.44l-3.66 2.84C3.26 21.31 7.31 24 12 24z" />
+                      </svg>
+                      <span>{classroomSyncing ? "Connecting..." : "Sign in with Google"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setAnyGmailPanelOpen(prev => !prev)}
+                      className="h-10 px-4 rounded-xl bg-[#0072FF] hover:bg-[#005ce6] text-white text-xs sm:text-sm font-medium flex items-center gap-2 cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      <KeyRound className="w-4 h-4" />
+                      <span>{anyGmailPanelOpen ? "Hide Any-Gmail Setup" : "Join with Any Gmail (Free)"}</span>
+                    </button>
+                  </div>
                 )}
               </div>
 
               {classroomSyncError && (
-                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 space-y-2 text-xs text-amber-900 dark:text-amber-200">
-                  <div className="flex items-start gap-2">
+                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 flex flex-wrap items-start justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+                  <div className="flex items-start gap-2 flex-1 min-w-[220px]">
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                    <span className="flex-1 leading-relaxed">{classroomSyncError}</span>
+                    <span className="leading-relaxed">{classroomSyncError}</span>
                   </div>
-                  {(classroomSyncError.includes("403") || classroomSyncError.includes("Google Cloud Console")) && (
-                    <div className="pl-6 flex flex-wrap items-center gap-3 text-[11px] text-amber-800 dark:text-amber-300">
-                      <a
-                        href="https://console.cloud.google.com/auth/audience?project=dulcet-falcon-dzbz0"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-semibold underline hover:text-[#0072FF] dark:hover:text-[#00E5FF]"
-                      >
-                        <span>Open Google Auth Audience (dulcet-falcon-dzbz0)</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
+                  {!anyGmailPanelOpen && (
+                    <button
+                      type="button"
+                      onClick={() => setAnyGmailPanelOpen(true)}
+                      className="px-3 py-1.5 rounded-lg bg-[#0072FF] hover:bg-[#005ce6] text-white text-[11px] font-medium cursor-pointer shrink-0"
+                    >
+                      Open Any-Gmail Free Bridge
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Any-Gmail Classroom Setup Panel (Apps Script Bridge & Calendar ICS Feed) */}
+              {anyGmailPanelOpen && (
+                <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#181c2b] border border-slate-200 dark:border-white/[0.08] space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 dark:border-white/[0.06] pb-3">
+                    <div>
+                      <h3 className="text-xs font-semibold text-slate-900 dark:text-white">
+                        Connect ANY Gmail or School Account (Zero 403 Restrictions · 100% Free)
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-[#94a3b8] mt-0.5">
+                        Works for every Gmail or Workspace Classroom account without waiting for Google OAuth verification.
+                      </p>
                     </div>
+                    <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-200/70 dark:bg-[#0f111a] border border-slate-200 dark:border-white/[0.06]">
+                      <button
+                        type="button"
+                        onClick={() => setAnyGmailTab("apps_script")}
+                        className={`px-3 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
+                          anyGmailTab === "apps_script"
+                            ? "bg-white dark:bg-[#1b2032] text-slate-900 dark:text-white shadow-xs"
+                            : "text-slate-600 dark:text-[#94a3b8]"
+                        }`}
+                      >
+                        Apps Script (Full Sync)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAnyGmailTab("ics")}
+                        className={`px-3 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors flex items-center gap-1 ${
+                          anyGmailTab === "ics"
+                            ? "bg-white dark:bg-[#1b2032] text-slate-900 dark:text-white shadow-xs"
+                            : "text-slate-600 dark:text-[#94a3b8]"
+                        }`}
+                      >
+                        <Calendar className="w-3 h-3" />
+                        <span>Calendar .ics Feed</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {anyGmailTab === "apps_script" ? (
+                    <form
+                      onSubmit={async e => {
+                        e.preventDefault();
+                        if (!bridgeUrlInput.trim()) return;
+                        const ok = await connectClassroomBridge({
+                          bridgeUrl: bridgeUrlInput.trim(),
+                          bridgeSecret: bridgeSecretInput.trim(),
+                          accountEmail: bridgeEmailInput.trim()
+                        });
+                        if (ok) {
+                          setAnyGmailPanelOpen(false);
+                        }
+                      }}
+                      className="space-y-3"
+                    >
+                      <ol className="text-[11px] text-slate-600 dark:text-[#cbd5e1] space-y-1.5 list-decimal list-inside">
+                        <li>
+                          Open{" "}
+                          <a
+                            href="https://script.google.com/home/start"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[#0072FF] dark:text-[#00E5FF] font-medium hover:underline inline-flex items-center gap-0.5"
+                          >
+                            <span>script.google.com</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>{" "}
+                          signed into the Gmail account that has your Classroom, click <strong>New project</strong>, and paste the script below.
+                        </li>
+                        <li>
+                          In the left sidebar next to <strong>Services</strong>, click <strong>+</strong>, select <strong>Google Classroom API</strong>, and click <strong>Add</strong>.
+                        </li>
+                        <li>
+                          Click <strong>Deploy → New deployment → Web app</strong>, set <strong>Execute as: Me</strong> and <strong>Who has access: Anyone</strong>, authorize once, and paste the <code>/exec</code> URL below.
+                        </li>
+                      </ol>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const code = buildAppsScriptBridgeCode(bridgeSecretInput);
+                            void navigator.clipboard.writeText(code).then(() => {
+                              setCopiedBridgeScript(true);
+                              setTimeout(() => setCopiedBridgeScript(false), 2500);
+                            });
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {copiedBridgeScript ? <Check className="w-3.5 h-3.5 text-emerald-400 dark:text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>{copiedBridgeScript ? "Copied Bridge Script!" : "1. Copy Bridge Script"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowScriptCode(prev => !prev)}
+                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] text-slate-700 dark:text-[#cbd5e1] text-[11px] font-medium cursor-pointer"
+                        >
+                          {showScriptCode ? "Hide Script Code" : "Preview Script"}
+                        </button>
+                        <span className="text-[10px] text-slate-400 dark:text-[#64748b] font-mono">
+                          Key: {bridgeSecretInput}
+                        </span>
+                      </div>
+
+                      {showScriptCode && (
+                        <pre className="p-3 rounded-lg bg-[#0b0d14] text-slate-200 text-[10px] font-mono overflow-x-auto max-h-44 gemini-scroll border border-white/10">
+                          {buildAppsScriptBridgeCode(bridgeSecretInput)}
+                        </pre>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input
+                          type="email"
+                          value={bridgeEmailInput}
+                          onChange={e => setBridgeEmailInput(e.target.value)}
+                          placeholder="Your Classroom Gmail (optional)"
+                          className="bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#0072FF]"
+                        />
+                        <input
+                          type="url"
+                          required
+                          value={bridgeUrlInput}
+                          onChange={e => setBridgeUrlInput(e.target.value)}
+                          placeholder="https://script.google.com/macros/s/.../exec"
+                          className="sm:col-span-2 bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#0072FF]"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setAnyGmailPanelOpen(false)}
+                          className="px-3 py-1.5 rounded-xl bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] text-slate-700 dark:text-[#cbd5e1] text-xs font-medium cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={classroomSyncing || !bridgeUrlInput.trim()}
+                          className="px-4 py-1.5 rounded-xl bg-[#0072FF] hover:bg-[#005ce6] disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+                        >
+                          {classroomSyncing ? "Syncing Classroom..." : "2. Connect & Sync Classroom"}
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <form
+                      onSubmit={async e => {
+                        e.preventDefault();
+                        const urls = icsFeedInput
+                          .split(/\r?\n|,/)
+                          .map(u => u.trim())
+                          .filter(Boolean);
+                        if (urls.length === 0) return;
+                        const ok = await connectClassroomIcsFeeds({
+                          feedUrls: urls,
+                          accountEmail: bridgeEmailInput.trim()
+                        });
+                        if (ok) {
+                          setAnyGmailPanelOpen(false);
+                        }
+                      }}
+                      className="space-y-3"
+                    >
+                      <p className="text-[11px] text-slate-600 dark:text-[#cbd5e1] leading-relaxed">
+                        Open{" "}
+                        <a
+                          href="https://calendar.google.com/calendar/u/0/r/settings"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[#0072FF] dark:text-[#00E5FF] font-medium hover:underline inline-flex items-center gap-0.5"
+                        >
+                          <span>Google Calendar Settings</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        , select your Classroom course calendar on the left, copy its <strong>Secret address in iCal format</strong> (or Public address), and paste one or more URLs below (one per line).
+                      </p>
+
+                      <input
+                        type="email"
+                        value={bridgeEmailInput}
+                        onChange={e => setBridgeEmailInput(e.target.value)}
+                        placeholder="Gmail label (optional, e.g. student@gmail.com)"
+                        className="w-full bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#0072FF]"
+                      />
+
+                      <textarea
+                        rows={3}
+                        required
+                        value={icsFeedInput}
+                        onChange={e => setIcsFeedInput(e.target.value)}
+                        placeholder={"https://calendar.google.com/calendar/ical/.../basic.ics\n(paste one course .ics feed URL per line)"}
+                        className="w-full bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white font-mono focus:outline-none focus:border-[#0072FF]"
+                      />
+
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setAnyGmailPanelOpen(false)}
+                          className="px-3 py-1.5 rounded-xl bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] text-slate-700 dark:text-[#cbd5e1] text-xs font-medium cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={classroomSyncing || !icsFeedInput.trim()}
+                          className="px-4 py-1.5 rounded-xl bg-[#0072FF] hover:bg-[#005ce6] disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+                        >
+                          {classroomSyncing ? "Syncing Feeds..." : "Connect & Sync Calendars"}
+                        </button>
+                      </div>
+                    </form>
                   )}
                 </div>
               )}
@@ -1499,6 +1782,55 @@ export const StudyTableView: React.FC = () => {
         {/* ================================================================ */}
         {subTab === "ielts" && (
           <div className="space-y-6 text-left">
+            {/* IELTS Quick AI Practice Bar */}
+            <div className="p-4 rounded-2xl bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                  AI IELTS Coaching
+                </p>
+                <p className="text-xs text-slate-500 dark:text-[#94a3b8] mt-0.5">
+                  Target Band {studyWorkspace.ieltsTargetBand.toFixed(1)} · Launch a live Speaking mock or Writing Band feedback session.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    openVoiceWithAgent({
+                      id: "ielts_speaking_examiner",
+                      name: "IELTS Speaking Examiner",
+                      icon: "Award",
+                      description: "Live IELTS Speaking Part 1–3 examiner",
+                      goal: `Conduct an IELTS Speaking mock targeting Band ${studyWorkspace.ieltsTargetBand.toFixed(1)}`,
+                      tools: [],
+                      memory: "Session",
+                      category: "Education",
+                      instructions: `You are an official IELTS Speaking Examiner. Conduct a realistic IELTS Speaking test (Part 1 warm-up questions, Part 2 cue card with 1-minute prep, and Part 3 follow-up discussion). Ask one clear question at a time, speak naturally, and when asked for evaluation give an estimated Band score across Fluency & Coherence, Lexical Resource, Grammatical Range & Accuracy, and Pronunciation with tips to reach Band ${studyWorkspace.ieltsTargetBand.toFixed(1)}.`,
+                      voiceName: "Zephyr"
+                    })
+                  }
+                  className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:opacity-90 text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer"
+                >
+                  <Mic className="w-3.5 h-3.5" />
+                  <span>Speaking Mock (Voice)</span>
+                </button>
+                {onAskAI && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onAskAI(
+                        `Create a focused IELTS Band ${studyWorkspace.ieltsTargetBand.toFixed(1)} study drill for today based on my current scores (Listening ${studyWorkspace.ieltsScores.listening.toFixed(1)}, Reading ${studyWorkspace.ieltsScores.reading.toFixed(1)}, Writing ${studyWorkspace.ieltsScores.writing.toFixed(1)}, Speaking ${studyWorkspace.ieltsScores.speaking.toFixed(1)}) and give me a Writing Task 2 prompt to practice.`
+                      )
+                    }
+                    className="px-3.5 py-2 rounded-xl bg-[#0072FF] hover:bg-[#005ce6] text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Daily IELTS Coach (Chat)</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
             {/* IELTS Band Score Calculator */}
             <div className="p-5 rounded-2xl bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">

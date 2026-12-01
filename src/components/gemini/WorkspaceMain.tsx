@@ -18,34 +18,30 @@ import {
   Trash2,
   NotebookPen,
   Sparkles,
-  Mic,
-  Bot,
   FileText,
   RefreshCw,
   CheckCircle2
 } from "lucide-react";
 import { runAutomationTest } from "../../services/api";
-import { VoicePersonaName } from "../../types";
 import { loadVoiceAccent, speakWithAccent } from "../../lib/voice";
 import { LibraryView } from "../workspace/LibraryView";
 import { StudyTableView } from "../workspace/StudyTableView";
-import { CodersView } from "../workspace/CodersView";
 
 const PROMPT_SUGGESTIONS = [
   {
-    text: "Clean up my calendar for me",
-    icon: Clock,
-    mode: "Act" as const
+    text: "Give me an IELTS Speaking Part 2 cue card & sample Band 8 answer",
+    icon: Target,
+    mode: "Ask" as const
   },
   {
-    text: "Plan a trip to Cox's Bazar",
+    text: "Review my IELTS Writing Task 2 essay structure & vocabulary",
     icon: MapPin,
     mode: "Research" as const
   },
   {
-    text: "Reset my focus in 5 minutes",
-    icon: Target,
-    mode: "Ask" as const
+    text: "Plan a weekly university Study Table & exam revision schedule",
+    icon: Clock,
+    mode: "Act" as const
   }
 ];
 
@@ -131,7 +127,6 @@ export const WorkspaceMain: React.FC<WorkspaceMainProps> = ({ onOpenNewNotebook 
     activeAIMode,
     isOfflineMode,
     userProfile,
-    updateUserProfile,
     notebooks,
     activeNotebookId,
     setActiveNotebookId,
@@ -144,11 +139,6 @@ export const WorkspaceMain: React.FC<WorkspaceMainProps> = ({ onOpenNewNotebook 
     toggleAutomationStatus,
     addAutomation,
     deleteAutomation,
-    agentTemplates,
-    addAgentTemplate,
-    deleteAgentTemplate,
-    setActiveChatAgent,
-    openVoiceWithAgent,
     setIsPhoneActionsModalOpen,
     setActiveCommandConfirmation,
     addNotification
@@ -164,12 +154,6 @@ export const WorkspaceMain: React.FC<WorkspaceMainProps> = ({ onOpenNewNotebook 
   const [newAutoTrigger, setNewAutoTrigger] = useState("Daily at 9:00 AM");
   const [newAutoAction, setNewAutoAction] = useState("Summarize inbox & calendar agenda");
   const [runningAutoId, setRunningAutoId] = useState<string | null>(null);
-
-  // Customize agent quick-add state
-  const [showNewAgent, setShowNewAgent] = useState(false);
-  const [newAgentName, setNewAgentName] = useState("");
-  const [newAgentGoal, setNewAgentGoal] = useState("");
-  const [newAgentInstructions, setNewAgentInstructions] = useState("");
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -609,10 +593,16 @@ export const WorkspaceMain: React.FC<WorkspaceMainProps> = ({ onOpenNewNotebook 
   }
 
   // ------------------------------------------------------------------
-  // VIEW 6: STUDY TABLE (Academic & IELTS)
+  // VIEW 6: STUDY TABLE & IELTS PREPARATION
   // ------------------------------------------------------------------
-  if (activeWorkspaceView === "study-table") {
-    return <StudyTableView />;
+  if (activeWorkspaceView === "study-table" || activeWorkspaceView === "ielts") {
+    return (
+      <StudyTableView
+        activeSection={activeWorkspaceView === "ielts" ? "ielts" : "academic"}
+        onSelectSection={sec => setActiveWorkspaceView(sec === "ielts" ? "ielts" : "study-table")}
+        onAskAI={prompt => handleSendPrompt(prompt, undefined, !isOfflineMode, "Research")}
+      />
+    );
   }
 
   // ------------------------------------------------------------------
@@ -790,199 +780,12 @@ export const WorkspaceMain: React.FC<WorkspaceMainProps> = ({ onOpenNewNotebook 
     );
   }
 
-  // ------------------------------------------------------------------
-  // VIEW 8: CUSTOMIZE (Custom Agents, Engine & Instructions)
-  // ------------------------------------------------------------------
-  if (activeWorkspaceView === "customize") {
-    const handleCreateAgent = async (e: React.FormEvent) => {
-      e.preventDefault();
-      if (!newAgentName.trim()) return;
-      await addAgentTemplate({
-        id: `agent_${Date.now()}`,
-        name: newAgentName.trim(),
-        icon: "Sparkles",
-        description: newAgentGoal.trim() || "Custom specialized assistant",
-        goal: newAgentGoal.trim() || "Assist with tailored workflows",
-        tools: ["Web search", "DiptiK Notes"],
-        memory: "Long-term memory",
-        category: "Productivity",
-        instructions: newAgentInstructions.trim() || "Be concise, structured, and direct.",
-        voiceName: userProfile.voiceName || "Zephyr",
-        isCustom: true
-      });
-      setNewAgentName("");
-      setNewAgentGoal("");
-      setNewAgentInstructions("");
-      setShowNewAgent(false);
-    };
-
-    return (
-      <div className="flex-1 min-h-0 overflow-y-auto gemini-scroll px-4 sm:px-8 pb-12">
-        <div className="max-w-5xl mx-auto space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-white/[0.08] pb-4">
-            <div>
-              <h1 className="font-display text-2xl font-semibold text-slate-900 dark:text-white">Customize</h1>
-              <p className="text-sm text-slate-500 dark:text-[#94a3b8] mt-1">
-                Configure custom instructions, AI engine defaults, and specialized agents.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowNewAgent(prev => !prev)}
-              className="px-4 py-2 rounded-xl bg-[#0072FF] hover:bg-[#005ce6] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Create Agent</span>
-            </button>
-          </div>
-
-          <div className="p-5 rounded-2xl bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] space-y-4 text-left shadow-xs dark:shadow-none">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-[#94a3b8] mb-1.5">Default AI Engine</label>
-                <select
-                  value={userProfile.defaultEngine || "Gemini 4 Hydrogen (Default)"}
-                  onChange={e => updateUserProfile({ defaultEngine: e.target.value })}
-                  className="w-full bg-slate-50 dark:bg-[#181c2b] border border-slate-200 dark:border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#0072FF]"
-                >
-                  <option value="Gemini 4 Hydrogen (Default)">Gemini 4 Hydrogen (Default)</option>
-                  <option value="ChatGPT (OpenAI Style)">ChatGPT Style</option>
-                  <option value="Claude (Anthropic Style)">Claude Style</option>
-                  <option value="DiptiK Lite 350M (Offline)">On-Device Lite 350M (Offline)</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-[#94a3b8] mb-1.5">Live Voice Persona</label>
-                <select
-                  value={userProfile.voiceName || "Zephyr"}
-                  onChange={e => updateUserProfile({ voiceName: e.target.value as VoicePersonaName })}
-                  className="w-full bg-slate-50 dark:bg-[#181c2b] border border-slate-200 dark:border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#0072FF]"
-                >
-                  {(["Zephyr", "Puck", "Charon", "Kore", "Fenrir"] as const).map(v => (
-                    <option key={v} value={v}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-[#94a3b8] mb-1.5">Custom Instructions</label>
-              <textarea
-                rows={3}
-                value={userProfile.customInstructions || ""}
-                onChange={e => updateUserProfile({ customInstructions: e.target.value })}
-                placeholder="Tell DiptiK AI 3 how you prefer responses structured..."
-                className="w-full bg-slate-50 dark:bg-[#181c2b] border border-slate-200 dark:border-white/[0.08] focus:border-[#0072FF] rounded-xl p-3 text-xs text-slate-900 dark:text-white focus:outline-none"
-              />
-            </div>
-          </div>
-
-          {showNewAgent && (
-            <form
-              onSubmit={handleCreateAgent}
-              className="p-5 rounded-2xl bg-white dark:bg-[#121520] border border-[#0072FF]/40 space-y-3 text-left shadow-xs dark:shadow-none"
-            >
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">New Custom Agent</h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <input
-                  type="text"
-                  value={newAgentName}
-                  onChange={e => setNewAgentName(e.target.value)}
-                  required
-                  placeholder="Agent name (e.g. Agri Advisor)"
-                  className="bg-slate-50 dark:bg-[#181c2b] border border-slate-200 dark:border-white/[0.08] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none"
-                />
-                <input
-                  type="text"
-                  value={newAgentGoal}
-                  onChange={e => setNewAgentGoal(e.target.value)}
-                  placeholder="Primary goal..."
-                  className="bg-slate-50 dark:bg-[#181c2b] border border-slate-200 dark:border-white/[0.08] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none"
-                />
-              </div>
-              <textarea
-                rows={2}
-                value={newAgentInstructions}
-                onChange={e => setNewAgentInstructions(e.target.value)}
-                placeholder="System instructions..."
-                className="w-full bg-slate-50 dark:bg-[#181c2b] border border-slate-200 dark:border-white/[0.08] rounded-xl p-3 text-xs text-slate-900 dark:text-white focus:outline-none"
-              />
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowNewAgent(false)}
-                  className="px-3 py-1.5 rounded-lg text-xs text-slate-500 dark:text-[#94a3b8] hover:text-slate-900 dark:hover:text-white cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-1.5 rounded-lg bg-[#0072FF] text-white text-xs font-medium cursor-pointer"
-                >
-                  Save Agent
-                </button>
-              </div>
-            </form>
-          )}
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {agentTemplates.map(agent => (
-              <div
-                key={agent.id}
-                className="p-5 rounded-2xl bg-white dark:bg-[#121520] border border-slate-200 dark:border-white/[0.08] space-y-3 text-left flex flex-col justify-between shadow-xs dark:shadow-none"
-              >
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-                      <Bot className="w-4 h-4 text-[#0072FF] dark:text-[#00E5FF]" />
-                      <span>{agent.name}</span>
-                    </span>
-                    {agent.isCustom && (
-                      <button
-                        type="button"
-                        onClick={() => deleteAgentTemplate(agent.id)}
-                        className="p-1 text-slate-400 dark:text-[#64748b] hover:text-red-500 dark:hover:text-red-400 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                  <p className="text-xs text-slate-500 dark:text-[#94a3b8] leading-relaxed">{agent.description}</p>
-                </div>
-
-                <div className="flex items-center gap-2 pt-2 border-t border-slate-200 dark:border-white/[0.06]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveChatAgent(agent);
-                      setActiveConversationId(null);
-                      setActiveWorkspaceView("chat");
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-[#181c2b] hover:bg-slate-200 dark:hover:bg-[#1f2437] border border-slate-200 dark:border-white/[0.08] text-xs text-slate-800 dark:text-white cursor-pointer"
-                  >
-                    Chat with Agent
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openVoiceWithAgent(agent)}
-                    className="px-3 py-1.5 rounded-lg bg-blue-50 dark:bg-[#0072FF]/20 hover:bg-blue-100 dark:hover:bg-[#0072FF]/35 text-xs text-[#0072FF] dark:text-[#00E5FF] flex items-center gap-1 cursor-pointer"
-                  >
-                    <Mic className="w-3.5 h-3.5" />
-                    <span>Talk Live</span>
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // ------------------------------------------------------------------
-  // VIEW 9: CODERS (Tools Directory & CP Learning Hub)
-  // ------------------------------------------------------------------
-  return <CodersView />;
+  // Fallback to Study Table if an unknown view is selected
+  return (
+    <StudyTableView
+      activeSection="academic"
+      onSelectSection={sec => setActiveWorkspaceView(sec === "ielts" ? "ielts" : "study-table")}
+      onAskAI={prompt => handleSendPrompt(prompt, undefined, !isOfflineMode, "Research")}
+    />
+  );
 };

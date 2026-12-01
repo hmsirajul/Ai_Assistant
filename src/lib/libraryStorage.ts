@@ -297,6 +297,10 @@ export const DEFAULT_STUDY_WORKSPACE_STATE: StudyWorkspaceState = {
   codersCompletedIds: [],
   classroomConnection: {
     connected: false,
+    connectionMode: "oauth",
+    bridgeUrl: "",
+    bridgeSecret: "",
+    icsFeedUrls: [],
     accountEmail: "",
     accountName: "",
     lastSyncAt: "",

@@ -276,9 +276,8 @@ export type WorkspaceView =
   | "chat"
   | "library"
   | "study-table"
+  | "ielts"
   | "scheduled"
-  | "customize"
-  | "coders"
   | "notebook"
   | "all-notebooks";
 
@@ -382,6 +381,10 @@ export interface ClassroomNotificationRecord {
 
 export interface ClassroomConnectionState {
   connected: boolean;
+  connectionMode?: "oauth" | "apps_script" | "ics";
+  bridgeUrl?: string;
+  bridgeSecret?: string;
+  icsFeedUrls?: string[];
   accountEmail: string;
   accountName: string;
   lastSyncAt: string;

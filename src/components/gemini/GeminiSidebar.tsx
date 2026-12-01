@@ -6,9 +6,9 @@ import {
   Plus,
   BookOpen,
   GraduationCap,
+  Award,
   CalendarClock,
   SlidersHorizontal,
-  Code2,
   ChevronDown,
   ChevronRight,
   NotebookPen,
@@ -84,11 +84,10 @@ export const GeminiSidebar: React.FC<GeminiSidebarProps> = ({
   const [showFilterMenu, setShowFilterMenu] = useState(false);
 
   const navItems: { id: WorkspaceView; label: string; icon: React.ComponentType<{ className?: string; strokeWidth?: number }> }[] = [
-    { id: "library", label: "Library", icon: BookOpen },
     { id: "study-table", label: "Study Table", icon: GraduationCap },
-    { id: "scheduled", label: "Scheduled", icon: CalendarClock },
-    { id: "customize", label: "Customize", icon: SlidersHorizontal },
-    { id: "coders", label: "Coders", icon: Code2 }
+    { id: "ielts", label: "IELTS Prep", icon: Award },
+    { id: "library", label: "Library", icon: BookOpen },
+    { id: "scheduled", label: "Scheduled", icon: CalendarClock }
   ];
 
   const normalizedQuery = searchQuery.trim().toLowerCase();

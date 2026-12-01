@@ -81,8 +81,8 @@ export const ChatScreen: React.FC = () => {
   const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeConversation?.messages]);
+    messagesEndRef.current?.scrollIntoView({ behavior: isGenerating ? "auto" : "smooth" });
+  }, [activeConversation?.messages, isGenerating]);
 
   const handleSelectConversation = (id: string) => {
     setActiveConversationId(id);

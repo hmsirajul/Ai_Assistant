@@ -36,10 +36,13 @@ import {
 import {
   connectGoogleClassroomOAuth,
   fetchGoogleClassroomSnapshot,
+  fetchAppsScriptClassroomSnapshot,
+  fetchIcsClassroomSnapshot,
   getClassroomAccessToken,
   clearClassroomAccessToken,
   dispatchBrowserNotification,
-  requestBrowserNotificationPermission
+  requestBrowserNotificationPermission,
+  GoogleClassroomSnapshot
 } from "../lib/googleClassroom";
 import {
   initialUserProfile,
@@ -370,6 +373,15 @@ interface AppContextType {
   classroomSyncing: boolean;
   classroomSyncError: string | null;
   connectGoogleClassroom: (forceSelectAccount?: boolean) => Promise<void>;
+  connectClassroomBridge: (params: {
+    bridgeUrl: string;
+    bridgeSecret?: string;
+    accountEmail?: string;
+  }) => Promise<boolean>;
+  connectClassroomIcsFeeds: (params: {
+    feedUrls: string[];
+    accountEmail?: string;
+  }) => Promise<boolean>;
   syncGoogleClassroomNow: (options?: {
     silent?: boolean;
     isInitialConnect?: boolean;
@@ -990,6 +1002,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             };
             studyWorkspaceRef.current = mergedStudy;
             setStudyWorkspace(mergedStudy);
+            const connMode = mergedStudy.classroomConnection?.connectionMode || "oauth";
+            const hasPersistentBridge =
+              (connMode === "apps_script" && Boolean(mergedStudy.classroomConnection?.bridgeUrl)) ||
+              (connMode === "ics" && Boolean(mergedStudy.classroomConnection?.icsFeedUrls?.length));
+            setClassroomTokenReady(hasPersistentBridge || Boolean(getClassroomAccessToken()));
           } else {
             studyWorkspaceRef.current = DEFAULT_STUDY_WORKSPACE_STATE;
             setStudyWorkspace(DEFAULT_STUDY_WORKSPACE_STATE);
@@ -2204,233 +2221,276 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
+  const applyClassroomSnapshot = async (
+    snapshot: GoogleClassroomSnapshot,
+    options?: {
+      silent?: boolean;
+      isInitialConnect?: boolean;
+      replaceClassroomItems?: boolean;
+    },
+    connOverrides?: Partial<ClassroomConnectionState>
+  ) => {
+    const curr = studyWorkspaceRef.current;
+    const prevConn = curr.classroomConnection || DEFAULT_STUDY_WORKSPACE_STATE.classroomConnection;
+    const hadPreviousSync = Boolean(prevConn.lastSyncAt) && !options?.isInitialConnect;
+
+    // 1. De-duplicated assignment upsert into academicChecklist (Study Table Task Manager)
+    const baseChecklist = options?.replaceClassroomItems
+      ? (curr.academicChecklist || []).filter(item => item.source !== "google_classroom")
+      : [...(curr.academicChecklist || [])];
+    const existingChecklist = [...baseChecklist];
+    const byExternalId = new Map<string, number>();
+    existingChecklist.forEach((item, idx) => {
+      if (item.externalId) {
+        byExternalId.set(item.externalId, idx);
+      }
+    });
+
+    let newAssignmentCount = 0;
+    const newlyAddedAssignments: typeof snapshot.assignments = [];
+
+    for (const a of snapshot.assignments) {
+      const existingIdx = byExternalId.get(a.externalId);
+      if (existingIdx !== undefined) {
+        const prevTask = existingChecklist[existingIdx];
+        existingChecklist[existingIdx] = {
+          ...prevTask,
+          title: a.title,
+          category: "Classroom",
+          dueDate: a.dueDateLabel,
+          source: "google_classroom",
+          externalId: a.externalId,
+          courseId: a.courseId,
+          courseName: a.courseName,
+          description: a.description || undefined,
+          linkUrl: a.linkUrl || undefined,
+          attachmentUrl: a.attachmentUrl || undefined,
+          attachmentLabel: a.attachmentLabel || undefined,
+          updatedAtIso: a.updateTime
+        };
+      } else {
+        newAssignmentCount += 1;
+        newlyAddedAssignments.push(a);
+        const createdTask: StudyCheckItem = {
+          id: `ack_gc_${sanitizeDocId(a.externalId)}`,
+          title: a.title,
+          category: "Classroom",
+          dueDate: a.dueDateLabel,
+          completed: false,
+          source: "google_classroom",
+          externalId: a.externalId,
+          courseId: a.courseId,
+          courseName: a.courseName,
+          description: a.description || undefined,
+          linkUrl: a.linkUrl || undefined,
+          attachmentUrl: a.attachmentUrl || undefined,
+          attachmentLabel: a.attachmentLabel || undefined,
+          updatedAtIso: a.updateTime
+        };
+        existingChecklist.unshift(createdTask);
+        byExternalId.set(a.externalId, 0);
+        existingChecklist.forEach((item, idx) => {
+          if (item.externalId) byExternalId.set(item.externalId, idx);
+        });
+      }
+    }
+
+    // Prioritize keeping manual tasks + newest Classroom tasks within Firestore's 100-item bound
+    const manualTasks = existingChecklist.filter(t => t.source !== "google_classroom");
+    const classroomTasks = existingChecklist.filter(t => t.source === "google_classroom");
+    const mergedChecklist = [
+      ...classroomTasks.slice(0, Math.max(0, 100 - manualTasks.length)),
+      ...manualTasks
+    ].slice(0, 100);
+
+    // 2. Smart Notification History & Alerts (Assignments + Announcements + Materials)
+    const prevHistory = options?.replaceClassroomItems
+      ? []
+      : [...(curr.classroomNotificationHistory || [])];
+    const existingHistoryExternalIds = new Set(prevHistory.map(h => h.externalId));
+    const newHistoryRecords: ClassroomNotificationRecord[] = [];
+    const formatLabel = (iso: string) => {
+      const dt = new Date(iso);
+      if (Number.isNaN(dt.getTime())) return "Just now";
+      return dt.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    };
+
+    for (const a of snapshot.assignments) {
+      if (!existingHistoryExternalIds.has(a.externalId)) {
+        existingHistoryExternalIds.add(a.externalId);
+        newHistoryRecords.push({
+          id: `cn_a_${sanitizeDocId(a.externalId)}`,
+          externalId: a.externalId,
+          type: "assignment",
+          courseId: a.courseId,
+          courseName: a.courseName,
+          teacherName: a.teacherName,
+          title: a.title,
+          summary: a.description ? a.description.slice(0, 180) : `New assignment due ${a.dueDateLabel}.`,
+          linkUrl: a.linkUrl,
+          createdAtIso: a.updateTime || a.creationTime,
+          timestampLabel: formatLabel(a.updateTime || a.creationTime),
+          read: !hadPreviousSync
+        });
+      }
+    }
+
+    const newlyDetectedUpdates: typeof snapshot.updates = [];
+    for (const u of snapshot.updates) {
+      if (!existingHistoryExternalIds.has(u.externalId)) {
+        existingHistoryExternalIds.add(u.externalId);
+        newlyDetectedUpdates.push(u);
+        newHistoryRecords.push({
+          id: `cn_u_${sanitizeDocId(u.externalId)}`,
+          externalId: u.externalId,
+          type: u.type,
+          courseId: u.courseId,
+          courseName: u.courseName,
+          teacherName: u.teacherName,
+          title: u.title,
+          summary: u.summary,
+          linkUrl: u.linkUrl,
+          createdAtIso: u.updateTime || u.creationTime,
+          timestampLabel: formatLabel(u.updateTime || u.creationTime),
+          read: !hadPreviousSync
+        });
+      }
+    }
+
+    const mergedHistory = [...newHistoryRecords, ...prevHistory]
+      .sort((a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime())
+      .slice(0, 100);
+
+    const syncTimestamp = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const nextState: StudyWorkspaceState = {
+      ...curr,
+      academicChecklist: mergedChecklist,
+      classroomConnection: {
+        ...prevConn,
+        ...connOverrides,
+        connected: true,
+        lastSyncAt: syncTimestamp,
+        courses: snapshot.courses
+      },
+      classroomNotificationHistory: mergedHistory
+    };
+
+    studyWorkspaceRef.current = nextState;
+    setStudyWorkspace(nextState);
+    if (studySyncTimerRef.current) {
+      window.clearTimeout(studySyncTimerRef.current);
+    }
+    await persistStudyWorkspaceToFirestore(nextState);
+
+    // 3. Emit targeted notifications respecting user preferences
+    if (!hadPreviousSync) {
+      addNotification({
+        title: "Google Classroom Connected",
+        message: `Synced ${snapshot.courses.length} course(s), ${snapshot.assignments.length} assignment(s), and ${snapshot.updates.length} classroom update(s).`,
+        category: "system"
+      });
+    } else {
+      if (prevConn.assignmentNotifications && newlyAddedAssignments.length > 0) {
+        const topA = newlyAddedAssignments[0];
+        const extra = newlyAddedAssignments.length > 1 ? ` (+${newlyAddedAssignments.length - 1} more)` : "";
+        const msg = `${topA.courseName}: ${topA.title} · Due ${topA.dueDateLabel}${extra}`;
+        addNotification({
+          title: "New Classroom Assignment Added",
+          message: msg,
+          category: "task",
+          actionUrl: topA.linkUrl,
+          actionLabel: "Open in Classroom"
+        });
+        if (prevConn.browserNotifications) {
+          dispatchBrowserNotification("New Classroom Assignment", msg);
+        }
+      }
+
+      if (prevConn.announcementNotifications && newlyDetectedUpdates.length > 0) {
+        const topU = newlyDetectedUpdates[0];
+        const extra = newlyDetectedUpdates.length > 1 ? ` (+${newlyDetectedUpdates.length - 1} more updates)` : "";
+        const msg = `${topU.teacherName}: ${topU.summary}${extra}`;
+        addNotification({
+          title: `${topU.courseName} · Announcement`,
+          message: msg,
+          category: "reminder",
+          actionUrl: topU.linkUrl,
+          actionLabel: "Open Original Post"
+        });
+        if (prevConn.browserNotifications) {
+          dispatchBrowserNotification(`${topU.courseName} · ${topU.teacherName}`, msg);
+        }
+      } else if (!options?.silent && newAssignmentCount === 0 && newlyDetectedUpdates.length === 0) {
+        addNotification({
+          title: "Classroom Up to Date",
+          message: `Checked ${snapshot.courses.length} active course(s). No new posts since ${syncTimestamp}.`,
+          category: "system"
+        });
+      }
+    }
+
+    lastAutoPollAtRef.current = Date.now();
+  };
+
   const syncGoogleClassroomNow = async (options?: {
     silent?: boolean;
     isInitialConnect?: boolean;
     replaceClassroomItems?: boolean;
   }) => {
-    const token = getClassroomAccessToken();
-    if (!token) {
-      setClassroomTokenReady(false);
-      if (!options?.silent) {
-        setClassroomSyncError("Session token not active in memory. Reconnect Google Classroom to sync live updates.");
+    const conn = studyWorkspaceRef.current.classroomConnection;
+    const mode = conn?.connectionMode || "oauth";
+
+    if (mode === "oauth") {
+      const token = getClassroomAccessToken();
+      if (!token) {
+        setClassroomTokenReady(false);
+        if (!options?.silent) {
+          setClassroomSyncError("Session token not active in memory. Reconnect Google Classroom to sync live updates.");
+        }
+        return;
       }
+    } else if (mode === "apps_script" && !conn?.bridgeUrl) {
+      setClassroomTokenReady(false);
+      return;
+    } else if (mode === "ics" && (!conn?.icsFeedUrls || conn.icsFeedUrls.length === 0)) {
+      setClassroomTokenReady(false);
       return;
     }
+
     if (classroomSyncInFlightRef.current) return;
     classroomSyncInFlightRef.current = true;
     setClassroomSyncing(true);
     setClassroomSyncError(null);
 
     try {
-      const snapshot = await fetchGoogleClassroomSnapshot(token);
-      const curr = studyWorkspaceRef.current;
-      const prevConn = curr.classroomConnection || DEFAULT_STUDY_WORKSPACE_STATE.classroomConnection;
-      const hadPreviousSync = Boolean(prevConn.lastSyncAt) && !options?.isInitialConnect;
+      let snapshot: GoogleClassroomSnapshot;
+      let connOverrides: Partial<ClassroomConnectionState> | undefined;
 
-      // 1. De-duplicated assignment upsert into academicChecklist (Study Table Task Manager)
-      const baseChecklist = options?.replaceClassroomItems
-        ? (curr.academicChecklist || []).filter(item => item.source !== "google_classroom")
-        : [...(curr.academicChecklist || [])];
-      const existingChecklist = [...baseChecklist];
-      const byExternalId = new Map<string, number>();
-      existingChecklist.forEach((item, idx) => {
-        if (item.externalId) {
-          byExternalId.set(item.externalId, idx);
-        }
-      });
-
-      let newAssignmentCount = 0;
-      const newlyAddedAssignments: typeof snapshot.assignments = [];
-
-      for (const a of snapshot.assignments) {
-        const existingIdx = byExternalId.get(a.externalId);
-        if (existingIdx !== undefined) {
-          const prevTask = existingChecklist[existingIdx];
-          existingChecklist[existingIdx] = {
-            ...prevTask,
-            title: a.title,
-            category: "Classroom",
-            dueDate: a.dueDateLabel,
-            source: "google_classroom",
-            externalId: a.externalId,
-            courseId: a.courseId,
-            courseName: a.courseName,
-            description: a.description || undefined,
-            linkUrl: a.linkUrl || undefined,
-            attachmentUrl: a.attachmentUrl || undefined,
-            attachmentLabel: a.attachmentLabel || undefined,
-            updatedAtIso: a.updateTime
+      if (mode === "apps_script" && conn?.bridgeUrl) {
+        const bridgeSnap = await fetchAppsScriptClassroomSnapshot(conn.bridgeUrl, conn.bridgeSecret);
+        snapshot = bridgeSnap;
+        if (bridgeSnap.accountEmail && !conn.accountEmail) {
+          connOverrides = {
+            accountEmail: bridgeSnap.accountEmail,
+            accountName: bridgeSnap.accountName || bridgeSnap.accountEmail
           };
-        } else {
-          newAssignmentCount += 1;
-          newlyAddedAssignments.push(a);
-          const createdTask: StudyCheckItem = {
-            id: `ack_gc_${sanitizeDocId(a.externalId)}`,
-            title: a.title,
-            category: "Classroom",
-            dueDate: a.dueDateLabel,
-            completed: false,
-            source: "google_classroom",
-            externalId: a.externalId,
-            courseId: a.courseId,
-            courseName: a.courseName,
-            description: a.description || undefined,
-            linkUrl: a.linkUrl || undefined,
-            attachmentUrl: a.attachmentUrl || undefined,
-            attachmentLabel: a.attachmentLabel || undefined,
-            updatedAtIso: a.updateTime
-          };
-          existingChecklist.unshift(createdTask);
-          byExternalId.set(a.externalId, 0);
-          // Re-index map keys shifted by unshift
-          existingChecklist.forEach((item, idx) => {
-            if (item.externalId) byExternalId.set(item.externalId, idx);
-          });
         }
-      }
-
-      // Prioritize keeping manual tasks + newest Classroom tasks within Firestore's 100-item bound
-      const manualTasks = existingChecklist.filter(t => t.source !== "google_classroom");
-      const classroomTasks = existingChecklist.filter(t => t.source === "google_classroom");
-      const mergedChecklist = [
-        ...classroomTasks.slice(0, Math.max(0, 100 - manualTasks.length)),
-        ...manualTasks
-      ].slice(0, 100);
-
-      // 2. Smart Notification History & Alerts (Assignments + Announcements + Materials)
-      const prevHistory = options?.replaceClassroomItems
-        ? []
-        : [...(curr.classroomNotificationHistory || [])];
-      const existingHistoryExternalIds = new Set(prevHistory.map(h => h.externalId));
-      const newHistoryRecords: ClassroomNotificationRecord[] = [];
-      const formatLabel = (iso: string) => {
-        const dt = new Date(iso);
-        if (Number.isNaN(dt.getTime())) return "Just now";
-        return dt.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-      };
-
-      for (const a of snapshot.assignments) {
-        if (!existingHistoryExternalIds.has(a.externalId)) {
-          existingHistoryExternalIds.add(a.externalId);
-          newHistoryRecords.push({
-            id: `cn_a_${sanitizeDocId(a.externalId)}`,
-            externalId: a.externalId,
-            type: "assignment",
-            courseId: a.courseId,
-            courseName: a.courseName,
-            teacherName: a.teacherName,
-            title: a.title,
-            summary: a.description ? a.description.slice(0, 180) : `New assignment due ${a.dueDateLabel}.`,
-            linkUrl: a.linkUrl,
-            createdAtIso: a.updateTime || a.creationTime,
-            timestampLabel: formatLabel(a.updateTime || a.creationTime),
-            read: !hadPreviousSync
-          });
-        }
-      }
-
-      const newlyDetectedUpdates: typeof snapshot.updates = [];
-      for (const u of snapshot.updates) {
-        if (!existingHistoryExternalIds.has(u.externalId)) {
-          existingHistoryExternalIds.add(u.externalId);
-          newlyDetectedUpdates.push(u);
-          newHistoryRecords.push({
-            id: `cn_u_${sanitizeDocId(u.externalId)}`,
-            externalId: u.externalId,
-            type: u.type,
-            courseId: u.courseId,
-            courseName: u.courseName,
-            teacherName: u.teacherName,
-            title: u.title,
-            summary: u.summary,
-            linkUrl: u.linkUrl,
-            createdAtIso: u.updateTime || u.creationTime,
-            timestampLabel: formatLabel(u.updateTime || u.creationTime),
-            read: !hadPreviousSync
-          });
-        }
-      }
-
-      const mergedHistory = [...newHistoryRecords, ...prevHistory]
-        .sort((a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime())
-        .slice(0, 100);
-
-      const syncTimestamp = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      const nextState: StudyWorkspaceState = {
-        ...curr,
-        academicChecklist: mergedChecklist,
-        classroomConnection: {
-          ...prevConn,
-          connected: true,
-          lastSyncAt: syncTimestamp,
-          courses: snapshot.courses
-        },
-        classroomNotificationHistory: mergedHistory
-      };
-
-      studyWorkspaceRef.current = nextState;
-      setStudyWorkspace(nextState);
-      if (studySyncTimerRef.current) {
-        window.clearTimeout(studySyncTimerRef.current);
-      }
-      await persistStudyWorkspaceToFirestore(nextState);
-
-      // 3. Emit targeted notifications respecting user preferences
-      if (!hadPreviousSync) {
-        addNotification({
-          title: "Google Classroom Connected",
-          message: `Synced ${snapshot.courses.length} course(s), ${snapshot.assignments.length} assignment(s), and ${snapshot.updates.length} classroom update(s).`,
-          category: "system"
-        });
+      } else if (mode === "ics" && conn?.icsFeedUrls?.length) {
+        snapshot = await fetchIcsClassroomSnapshot(conn.icsFeedUrls);
       } else {
-        if (prevConn.assignmentNotifications && newlyAddedAssignments.length > 0) {
-          const topA = newlyAddedAssignments[0];
-          const extra = newlyAddedAssignments.length > 1 ? ` (+${newlyAddedAssignments.length - 1} more)` : "";
-          const msg = `${topA.courseName}: ${topA.title} · Due ${topA.dueDateLabel}${extra}`;
-          addNotification({
-            title: "New Classroom Assignment Added",
-            message: msg,
-            category: "task",
-            actionUrl: topA.linkUrl,
-            actionLabel: "Open in Classroom"
-          });
-          if (prevConn.browserNotifications) {
-            dispatchBrowserNotification("New Classroom Assignment", msg);
-          }
-        }
-
-        if (prevConn.announcementNotifications && newlyDetectedUpdates.length > 0) {
-          const topU = newlyDetectedUpdates[0];
-          const extra = newlyDetectedUpdates.length > 1 ? ` (+${newlyDetectedUpdates.length - 1} more updates)` : "";
-          const msg = `${topU.teacherName}: ${topU.summary}${extra}`;
-          addNotification({
-            title: `${topU.courseName} · Announcement`,
-            message: msg,
-            category: "reminder",
-            actionUrl: topU.linkUrl,
-            actionLabel: "Open Original Post"
-          });
-          if (prevConn.browserNotifications) {
-            dispatchBrowserNotification(`${topU.courseName} · ${topU.teacherName}`, msg);
-          }
-        } else if (!options?.silent && newAssignmentCount === 0 && newlyDetectedUpdates.length === 0) {
-          addNotification({
-            title: "Classroom Up to Date",
-            message: `Checked ${snapshot.courses.length} active course(s). No new posts since ${syncTimestamp}.`,
-            category: "system"
-          });
-        }
+        const token = getClassroomAccessToken()!;
+        snapshot = await fetchGoogleClassroomSnapshot(token);
       }
 
-      lastAutoPollAtRef.current = Date.now();
+      setClassroomTokenReady(true);
+      await applyClassroomSnapshot(snapshot, options, connOverrides);
     } catch (err: any) {
       if (err?.message === "CLASSROOM_TOKEN_EXPIRED") {
         clearClassroomAccessToken();
         setClassroomTokenReady(false);
         setClassroomSyncError("Google Classroom session expired. Click Reconnect to resume live sync.");
       } else {
-        const msg = err?.message || "Unable to reach Google Classroom API.";
+        const msg = err?.message || "Unable to reach Google Classroom.";
         setClassroomSyncError(msg);
         if (!options?.silent) {
           addNotification({
@@ -2469,6 +2529,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         classroomConnection: {
           ...(curr.classroomConnection || DEFAULT_STUDY_WORKSPACE_STATE.classroomConnection),
           connected: true,
+          connectionMode: "oauth",
+          bridgeUrl: "",
+          bridgeSecret: "",
+          icsFeedUrls: [],
           accountEmail: res.accountEmail,
           accountName: res.accountName,
           courses: isSwitchedAccount ? [] : curr.classroomConnection?.courses || []
@@ -2487,22 +2551,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     } catch (err: any) {
       setClassroomSyncing(false);
-      setClassroomTokenReady(Boolean(getClassroomAccessToken()));
+      const conn = studyWorkspaceRef.current.classroomConnection;
+      setClassroomTokenReady(
+        conn?.connectionMode === "apps_script" ||
+          conn?.connectionMode === "ics" ||
+          Boolean(getClassroomAccessToken())
+      );
       const code = String(err?.code || "").toLowerCase();
       const rawMessage = String(err?.message || "");
       const lowerMsg = rawMessage.toLowerCase();
       if (lowerMsg.includes("access_denied") || lowerMsg.includes("verification process") || code.includes("access-denied")) {
         const msg =
-          "Google blocked this account (Error 403: access_denied) because the app's Google Auth consent screen is still in Testing mode or blocked by a school Workspace admin.";
+          "Google OAuth blocked this Gmail on this project (403 access_denied). Use 'Join with Any Gmail (Free)' below to connect any Gmail right now via Apps Script Bridge or Calendar .ics Feed.";
         setClassroomSyncError(msg);
         addNotification({
-          title: "Google Classroom Access Blocked (403)",
+          title: "Use Any Gmail via Free Bridge",
           message: msg,
           category: "security"
         });
       } else if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
         setClassroomSyncError(
-          "Google sign-in popup was closed before completing authorization. If Google showed 'Error 403: access_denied', publish the OAuth Audience or add that email as a Test user in Google Cloud Console."
+          "Google sign-in popup was closed. If your Gmail gets 403 access_denied, use 'Join with Any Gmail (Free)' right below."
         );
       } else {
         const msg = rawMessage || "Could not authorize Google Classroom.";
@@ -2513,6 +2582,93 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           category: "security"
         });
       }
+    }
+  };
+
+  const connectClassroomBridge = async (params: {
+    bridgeUrl: string;
+    bridgeSecret?: string;
+    accountEmail?: string;
+  }): Promise<boolean> => {
+    setClassroomSyncError(null);
+    setClassroomSyncing(true);
+    clearClassroomAccessToken();
+    try {
+      const cleanUrl = params.bridgeUrl.trim();
+      const cleanSecret = (params.bridgeSecret || "").trim();
+      const snap = await fetchAppsScriptClassroomSnapshot(cleanUrl, cleanSecret);
+      const resolvedEmail = (params.accountEmail || "").trim() || snap.accountEmail || "Personal Gmail Bridge";
+      const resolvedName =
+        snap.accountName && snap.accountName !== "Classroom Bridge"
+          ? snap.accountName
+          : resolvedEmail.includes("@")
+          ? resolvedEmail.split("@")[0]
+          : "Apps Script Bridge";
+
+      const curr = studyWorkspaceRef.current;
+      const prevEmail = (curr.classroomConnection?.accountEmail || "").trim().toLowerCase();
+      const nextEmail = resolvedEmail.trim().toLowerCase();
+      const isSwitched = Boolean(prevEmail && nextEmail && prevEmail !== nextEmail) || curr.classroomConnection?.connectionMode !== "apps_script";
+
+      setClassroomTokenReady(true);
+      await applyClassroomSnapshot(
+        snap,
+        { silent: false, isInitialConnect: true, replaceClassroomItems: isSwitched },
+        {
+          connectionMode: "apps_script",
+          bridgeUrl: cleanUrl,
+          bridgeSecret: cleanSecret,
+          icsFeedUrls: [],
+          accountEmail: resolvedEmail,
+          accountName: resolvedName
+        }
+      );
+      return true;
+    } catch (err: any) {
+      const msg = err?.message || "Failed to connect Apps Script Classroom Bridge.";
+      setClassroomSyncError(msg);
+      return false;
+    } finally {
+      setClassroomSyncing(false);
+    }
+  };
+
+  const connectClassroomIcsFeeds = async (params: {
+    feedUrls: string[];
+    accountEmail?: string;
+  }): Promise<boolean> => {
+    setClassroomSyncError(null);
+    setClassroomSyncing(true);
+    clearClassroomAccessToken();
+    try {
+      const cleanUrls = params.feedUrls.map(u => u.trim()).filter(Boolean).slice(0, 15);
+      const snap = await fetchIcsClassroomSnapshot(cleanUrls);
+      const resolvedEmail = (params.accountEmail || "").trim() || "Google Calendar ICS";
+      const resolvedName = resolvedEmail.includes("@") ? resolvedEmail.split("@")[0] : "Calendar Feed";
+
+      const curr = studyWorkspaceRef.current;
+      const isSwitched = curr.classroomConnection?.connectionMode !== "ics";
+
+      setClassroomTokenReady(true);
+      await applyClassroomSnapshot(
+        snap,
+        { silent: false, isInitialConnect: true, replaceClassroomItems: isSwitched },
+        {
+          connectionMode: "ics",
+          bridgeUrl: "",
+          bridgeSecret: "",
+          icsFeedUrls: cleanUrls,
+          accountEmail: resolvedEmail,
+          accountName: resolvedName
+        }
+      );
+      return true;
+    } catch (err: any) {
+      const msg = err?.message || "Failed to connect Google Calendar ICS feeds.";
+      setClassroomSyncError(msg);
+      return false;
+    } finally {
+      setClassroomSyncing(false);
     }
   };
 
@@ -2606,7 +2762,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Background Classroom sync across all app views (every 90s + on tab visibility return)
   useEffect(() => {
-    if (!isAuthenticated || !studyWorkspace.classroomConnection?.connected || !classroomTokenReady) {
+    const conn = studyWorkspace.classroomConnection;
+    const mode = conn?.connectionMode || "oauth";
+    const canPoll =
+      isAuthenticated &&
+      conn?.connected &&
+      (classroomTokenReady ||
+        (mode === "apps_script" && Boolean(conn.bridgeUrl)) ||
+        (mode === "ics" && Boolean(conn.icsFeedUrls?.length)));
+
+    if (!canPoll) {
       return;
     }
 
@@ -2625,7 +2790,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [isAuthenticated, studyWorkspace.classroomConnection?.connected, classroomTokenReady]);
+  }, [
+    isAuthenticated,
+    studyWorkspace.classroomConnection?.connected,
+    studyWorkspace.classroomConnection?.connectionMode,
+    studyWorkspace.classroomConnection?.bridgeUrl,
+    classroomTokenReady
+  ]);
 
   const addActivityLog = (log: Omit<ActivityLogItem, "id" | "timestamp">) => {
     const id = `act_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
@@ -2885,6 +3056,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         classroomSyncing,
         classroomSyncError,
         connectGoogleClassroom,
+        connectClassroomBridge,
+        connectClassroomIcsFeeds,
         syncGoogleClassroomNow,
         disconnectGoogleClassroom,
         updateClassroomPreferences,
